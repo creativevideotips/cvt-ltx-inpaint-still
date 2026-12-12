@@ -162,6 +162,22 @@ pcall(function()
   if keepTime then comp.CurrentTime = keepTime end
 end)"""
 
+# cvt1.33, measured in Fusion Studio 2026-12-12: there the playhead moves to the last rendered frame about 0.1 s after the
+# render has returned, and the render range can go with it, after the script has put them back. So the script watches
+# them for a second and puts them back each time they move.
+WATCH_PLAYHEAD_LUA = """
+for _ = 1, 10 do
+  bmd.wait(0.1)
+  local now = comp:GetAttrs()
+  if (keepTime and comp.CurrentTime ~= keepTime) or now.COMPN_RenderStart ~= keep.COMPN_RenderStart or
+      now.COMPN_RenderEnd ~= keep.COMPN_RenderEnd then
+    pcall(function()
+      comp:SetAttrs({ COMPN_RenderStart = keep.COMPN_RenderStart, COMPN_RenderEnd = keep.COMPN_RenderEnd })
+      if keepTime then comp.CurrentTime = keepTime end
+    end)
+  end
+end"""
+
 
 def render_lua(host: str, node_id: str, token: str, frame: int) -> str:
     """cvt1.32, from LTX Inpaint Video: renders the node at one frame, the way a Saver is rendered, and the node keeps
@@ -181,7 +197,7 @@ comp:Unlock()
 pcall(function()  -- never fails the render
   comp:SetAttrs({{ COMPN_RenderStart = keep.COMPN_RenderStart, COMPN_RenderEnd = keep.COMPN_RenderEnd }})
   if keepTime then comp.CurrentTime = keepTime end
-end)""" + (RESOLVE_PLAYHEAD_LUA if host == "resolve" else "") + """
+end)""" + (RESOLVE_PLAYHEAD_LUA if host == "resolve" else "") + WATCH_PLAYHEAD_LUA + """
 say(fine and ok and "RENDERED" or "PROBLEM the render failed or was cancelled, see the Console")
 """
 

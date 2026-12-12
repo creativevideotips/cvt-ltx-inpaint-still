@@ -302,6 +302,8 @@ class FusionLink(unittest.TestCase):
         # Resolve moves its own playhead too: the time is put back again after a call that syncs it (cvt1.32)
         self.assertIn("GetCurrentVideoItem()\n  if keepTime then comp.CurrentTime = keepTime end", code)
         self.assertNotIn("GetCurrentVideoItem", fusion_link.render_lua("fusion", "abc", "tok-1", 1032))
+        # cvt1.33: Fusion Studio moves the playhead and range about 0.1 s after the render, so they are watched for a second
+        self.assertIn("bmd.wait(0.1)", fusion_link.render_lua("fusion", "abc", "tok-1", 1032))
 
     def test_each_prefix_gets_its_own_loader(self):
         sign = fusion_link.loader_name("/a/sign_LTXStill_f01032_A.exr")

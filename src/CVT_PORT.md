@@ -33,6 +33,14 @@ Tests that led to this design are in `../cvtLTXInpaintTest/ltx_inpaint_test.py`.
 
 ## Versions
 
+- **cvt1.33:** in Fusion Studio the playhead and the render range stay where they were after Process and Copy for LLM.
+
+  Tested in Fusion Studio 2026-12-12 (a 1280x720 EXR plate, Reference Frame 5 with the playhead on 8): 1.32 left the
+  playhead on 5 and the range at 5-5. Fusion Studio moves both about 0.1 s after the render has returned, after the
+  script had put them back; the render script now watches them for a second and puts them back each time
+  (`WATCH_PLAYHEAD_LUA`). After it: playhead 8, range 1-9, stills in 0:20 to 0:46, Loaders at the node's left, the
+  second 3 below the first, prompt in Comments, no dialogs from a Process. An unconnected Ellipse came to the node at
+  the comp's frame format (1920x1080) whatever its own size, and the size check caught it: set the comp's format.
 - **cvt1.32:** Process and Copy for LLM read the frame through a render of the node, so Resolve no longer freezes on a button press, and the playhead and render range stay where they were. Memory protection: only one LTX model at a time across the LTX tools, about 54 GB free needed before loading (64 GB in ACEScg or Linear sRGB), and a job is stopped if free memory falls below 10 GB. Stills' Loaders go to the left of the node and a little lower, named with the tool type first (`Loader_sh010_LTXStill_f01032_A`), with your prompt in their Comments.
 
   Details (the lessons of LTX Inpaint Video and Nano Banana, 2026-12-12, all five Chadwick asked for):

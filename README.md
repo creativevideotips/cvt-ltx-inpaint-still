@@ -6,11 +6,11 @@ From [Creative Video Tips](https://creativevideotips.com), created by Chadwick. 
 
 ## Download
 
-### [Download the installer: LTXInpaintStill-1.32.pkg](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.32/LTXInpaintStill-1.32.pkg)
+### [Download the installer: LTXInpaintStill-1.33.pkg](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.33/LTXInpaintStill-1.33.pkg)
 
-### [Download the guide (PDF)](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.32/LTX_Inpaint_Still_Guide.pdf)
+### [Download the guide (PDF)](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.33/LTX_Inpaint_Still_Guide.pdf)
 
-### [Download the outpainting macro](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.32/cvt_LTXOutpaintCanvas.setting)
+### [Download the outpainting macro](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.33/cvt_LTXOutpaintCanvas.setting)
 
 ![A wipe across a stairs shot: the man on the left, and the still with him removed on the right, with the mask drawn around him](ltx_inpaint_still_wipe.jpg)
 
