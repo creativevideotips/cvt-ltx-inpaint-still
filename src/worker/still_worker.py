@@ -33,7 +33,7 @@ import numpy as np  # noqa: E402
 import ltx_worker  # noqa: E402
 from ltxag_worker import transport  # noqa: E402
 from ltxag_worker.log import Logger  # noqa: E402
-from ltxis_worker import exr, fill, hdr, person  # noqa: E402
+from ltxis_worker import exr, fill, hdr, memory, person  # noqa: E402
 
 log = Logger("still")
 
@@ -297,7 +297,7 @@ class Server(ltx_worker.Server):
         except ltx_worker.Cancelled:
             log.warn("client disconnected mid-job; job abandoned")
         except Exception as exc:  # noqa: BLE001 - report everything to the client
-            kind, msg = ltx_worker.classify(exc)
+            kind, msg = classify(exc)
             log.error(f"job failed: {kind} {msg}\n{traceback.format_exc()}")
             try:
                 emit("error", kind, msg)
@@ -309,6 +309,14 @@ class Server(ltx_worker.Server):
             log.job = "-"
             self.write_info("ready")
         return "unload" if job.get("unload", False) else "ok"
+
+
+def classify(exc: BaseException) -> tuple[str, str]:
+    """As Alpha Gen's, and it knows our own limit (cvt1.32), which torch reports as a plain RuntimeError."""
+    if "MPS backend out of memory" in str(exc):
+        return "oom", (f"the model asked for more than the {memory.MODEL_LIMIT_GB:.0f} GB it may use. Use a lower Work Scale "
+                       "or a smaller mask")
+    return ltx_worker.classify(exc)
 
 
 def main() -> int:
@@ -323,6 +331,12 @@ def main() -> int:
     ap.add_argument("--host-pid", type=int, default=0, help="serve: exit when this process is gone")
     ap.add_argument("--idle-timeout", type=float, default=ltx_worker.IDLE_TIMEOUT_DEFAULT)
     a = ap.parse_args()
+    import torch
+
+    # cvt1.32, from LTX Inpaint Video: torch's own limit is above what the Mac can spare. Past this it reports out of
+    # memory, and the job fails with a message where it could have taken the Mac down.
+    working_set = torch.mps.recommended_max_memory() / memory.GB
+    torch.mps.set_per_process_memory_fraction(min(1.0, memory.MODEL_LIMIT_GB / working_set))
     if a.encode_prompt:
         return encode_prompt(a.encode_prompt, a.out, a.model_dir)
     if a.serve:
@@ -342,7 +356,7 @@ def main() -> int:
         emit("info", f"model ready after {time.time() - t0:.1f} s")
         run_job(engine, job, emit)
     except Exception as exc:  # noqa: BLE001 - report everything, with traceback
-        kind, msg = ltx_worker.classify(exc)
+        kind, msg = classify(exc)
         emit("error", kind, msg)
         traceback.print_exc(file=sys.stdout)
         return 2

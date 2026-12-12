@@ -33,6 +33,29 @@ Tests that led to this design are in `../cvtLTXInpaintTest/ltx_inpaint_test.py`.
 
 ## Versions
 
+- **cvt1.32:** Process and Copy for LLM read the frame through a render of the node, so Resolve no longer freezes on a button press, and the playhead and render range stay where they were. Memory protection: only one LTX model at a time across the LTX tools, about 54 GB free needed before loading (64 GB in ACEScg or Linear sRGB), and a job is stopped if free memory falls below 10 GB. Stills' Loaders go to the left of the node and a little lower, named with the tool type first (`Loader_sh010_LTXStill_f01032_A`), with your prompt in their Comments.
+
+  Details (the lessons of LTX Inpaint Video and Nano Banana, 2026-12-12, all five Chadwick asked for):
+  - **Read inside a render.** Process and Copy for LLM no longer fetch the picture and mask in the button press (which
+    froze Resolve with LTX Still Motion). The press reads the controls and starts a thread; the thread waits until no
+    node of ours has drawn for a second, then `worker/still_render.py` sets the hidden `readToken` and calls
+    `comp:Render` for this node at the Reference Frame, with the comp locked and its render range and current frame
+    put back. `render()` keeps the whole, full-size frame it draws with that token (`capture`), and the thread stages
+    it and starts the job. Killing the script aborts the render and unlocks the comp.
+  - **Memory protection** (`worker/ltxis_worker/memory.py`, Inpaint Video's): no Process while another LTX tool holds
+    its model; 54 GB free before loading (64 for ACEScg and Linear sRGB), checked by the node and again by the job;
+    a 60 GB limit on the model process; and a watch that ends the job below 10 GB free or at critical pressure.
+  - **Loader placement:** left of the node and 1.5 lower, the last one 2 left of it, flowing right; further down if
+    taken; placed with `flow:SetPos` after AddTool.
+  - **Loader names** are type first: `Loader_sh010_LTXStill_f01032_A`.
+  - **The prompt** goes in each new Loader's Comments (Settings tab).
+  - Tested in Resolve 2026-12-12 (NYC, TEST_VFX090, ACEScg, frame 1030 read with the playhead on 1066): Copy for LLM and
+    three Process runs, 1:50 with the model loading and 1:11 loaded, lowest free memory 51 GB. Two fixes from it: the
+    render also moves Resolve's own playhead, and the job's next call to Resolve's timeline brought the comp there, so
+    the render script makes that call itself and puts the time back again (`RESOLVE_PLAYHEAD_LUA`); and stills from an
+    earlier Process are stacked 3 apart, since at 2 their thumbnails touched (Chadwick).
+  - `test_node` (the small OFX host from Inpaint Video) checks that Copy for LLM gets the Reference Frame's picture,
+    read only inside a render, and that a frame the host never draws is reported.
 - **cvt1.31:** the model is loaded without the sound track it was made to generate beside the picture, as in Alpha Gen
   cvt1.50: less memory and a faster Process, with the same stills. `worker/ltx_worker.py` is Alpha Gen cvt1.50's again,
   and Structure's second pass leaves the sound out too. `LTXAG_KEEP_AUDIO=1` loads the full model, for comparisons.

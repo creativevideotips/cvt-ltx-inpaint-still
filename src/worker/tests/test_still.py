@@ -8,13 +8,17 @@ Run with the LTX venv's Python: python -B tests/test_still.py
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from functools import partial
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -23,7 +27,7 @@ import numpy as np  # noqa: E402
 import still_llm  # noqa: E402
 import still_open_folder  # noqa: E402
 import still_worker  # noqa: E402
-from ltxis_worker import exr, fill, fusion_link, hdr, person, prompt  # noqa: E402
+from ltxis_worker import exr, fill, fusion_link, hdr, memory, person, prompt  # noqa: E402
 
 
 def solid_stage1(colour):
@@ -254,23 +258,25 @@ class FusionLink(unittest.TestCase):
         fuscript = fusion_link.find_fuscript("fusion") or fusion_link.find_fuscript("resolve")
 
         def row(x, y, count, taken):
-            table = ",".join(f"{{{a},{b}}}" for a, b in taken)
+            table = ",".join("{" + ",".join(str(v).lower() for v in t) + "}" for t in taken)
             code = fusion_link.ROW_FOR_LUA + f'io.write("LTXIS ", rowFor({x}, {y}, {count}, {{{table}}}), "\\n")'
             lines = fusion_link.parse_output(subprocess.run([fuscript, "-l", "lua", "-x", code], capture_output=True,
                                                             text=True, timeout=30).stdout)
             return float(lines[0])
 
-        self.assertAlmostEqual(row(1, 1.009, 3, []), 4.009)
-        # The stacked case: a first batch on the grid, then the node dragged to 1.506, 1.581.
-        # A thumbnail tile is about 1.6 tall, so each row must clear the last by more than that.
-        first_batch = [(3, 3.009), (4, 3.009), (5, 3.009)]
-        placed = row(1.506, 1.581, 5, first_batch)
-        self.assertGreaterEqual(placed - 3.009, 1.6)
-        # A third batch clears the second one too.
-        second_batch = [(1.506 + 1 + i, placed) for i in range(1, 6)]
-        self.assertGreaterEqual(row(1.506, 1.581, 5, first_batch + second_batch) - placed, 1.6)
-        # Tools off to the side don't push the batch down.
-        self.assertAlmostEqual(row(1, 1, 3, [(20, 2)]), 4.0)
+        # cvt1.32: 1.5 below the node, to its left; the last Loader 2 left of it.
+        self.assertAlmostEqual(row(10, 1, 3, []), 2.5)
+        # A chain tool just left of the node pushes the row down, clear of it.
+        self.assertGreaterEqual(row(10, 1, 3, [(9, 1)]) - 1, 1.7)
+        # A second batch clears the first.
+        # Stills from an earlier Process: 3 apart, so their thumbnails don't touch.
+        first_batch = [(10 - 2 - (3 - i), 2.5, True) for i in range(1, 4)]
+        self.assertGreaterEqual(row(10, 1, 3, first_batch) - 2.5, 3)
+        second = row(10, 1, 1, [(8, 2.5, True)])
+        self.assertEqual(second, 5.5)
+        self.assertEqual(row(10, 1, 1, [(8, 2.5, True), (8, second, True)]), 8.5)
+        # Tools to the right of the node, and far off to the side, don't push the batch down.
+        self.assertAlmostEqual(row(10, 1, 3, [(11, 2.5), (30, 2)]), 2.5)
 
     def test_a_dry_run_of_the_loaders_adds_nothing(self):
         real = fusion_link.loaders_lua("fusion", "abc", [("/a/x.exr", "LTXStill_f00001_A")])
@@ -279,15 +285,34 @@ class FusionLink(unittest.TestCase):
         self.assertIn("if true then", dry)
         self.assertLess(dry.index("os.exit(0)\nend\ncomp:Lock()"), dry.index('comp:AddTool("Loader"'))
 
+    def test_the_prompt_goes_in_the_loaders_comments(self):
+        code = fusion_link.loaders_lua("fusion", "abc", [("/a/x.exr", "Loader_x")], comment='a "clean" wall')
+        self.assertIn('local comment = "a \\"clean\\" wall"', code)
+        self.assertIn('loader:SetInput("Comments", comment)', code)
+        self.assertIn("flow:SetPos(loader, px, row)", code)
+
+    def test_a_render_puts_the_range_and_frame_back_and_unlocks(self):
+        code = fusion_link.render_lua("resolve", "abc", "tok-1", 1032)
+        self.assertIn('node:SetInput("readToken", "tok-1")', code)
+        self.assertIn("Start = 1032, End = 1032", code)
+        self.assertLess(code.index("comp:Lock()"), code.index("comp:Unlock()"))
+        self.assertIn("COMPN_RenderStart = keep.COMPN_RenderStart", code)
+        self.assertIn("comp.CurrentTime = keepTime", code)
+        self.assertIn("comp:AbortRender()", fusion_link.abort_lua("fusion", "abc"))
+        # Resolve moves its own playhead too: the time is put back again after a call that syncs it (cvt1.32)
+        self.assertIn("GetCurrentVideoItem()\n  if keepTime then comp.CurrentTime = keepTime end", code)
+        self.assertNotIn("GetCurrentVideoItem", fusion_link.render_lua("fusion", "abc", "tok-1", 1032))
+
     def test_each_prefix_gets_its_own_loader(self):
         sign = fusion_link.loader_name("/a/sign_LTXStill_f01032_A.exr")
         person = fusion_link.loader_name("/a/person_LTXStill_f01032_A.exr")
-        self.assertEqual(sign, "sign_LTXStill_f01032_A")
+        self.assertEqual(sign, "Loader_sign_LTXStill_f01032_A")
         self.assertNotEqual(sign, person)
 
     def test_loader_names_are_valid_tool_names(self):
-        self.assertEqual(fusion_link.loader_name("/a/sh.010-v2_LTXStill_f00001_B.exr"), "sh_010_v2_LTXStill_f00001_B")
-        self.assertEqual(fusion_link.loader_name("/a/010_LTXStill_f00001_A.exr"), "LTX_010_LTXStill_f00001_A")
+        # cvt1.32: the tool's type first, as LTX Inpaint Video names its tools
+        self.assertEqual(fusion_link.loader_name("/a/sh.010-v2_LTXStill_f00001_B.exr"), "Loader_sh_010_v2_LTXStill_f00001_B")
+        self.assertEqual(fusion_link.loader_name("/a/010_LTXStill_f00001_A.exr"), "Loader_010_LTXStill_f00001_A")
 
     def test_lua_strings_are_escaped(self):
         self.assertEqual(fusion_link.lua_string('a"b\\c'), '"a\\"b\\\\c"')
@@ -624,6 +649,78 @@ class Prompt(unittest.TestCase):
             with open(encoder, "wb") as f:
                 f.write(b"123")
             self.assertNotEqual(a, prompt.embedding_path("/c", "stairs", model))
+
+
+class Memory(unittest.TestCase):
+    """cvt1.32, from LTX Inpaint Video: what keeps a job from taking the Mac down."""
+
+    def test_numbers_match_the_plugin(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "ofx", "src", "plugin.cpp"),
+                  encoding="utf-8") as f:
+            text = f.read()
+        number = lambda name: float(re.search(name + r" = ([\d.]+)", text)[1])  # noqa: E731
+        self.assertEqual(number("kMemoryNeedGB"), memory.JOB_GB)
+        self.assertEqual(number("kMemoryNeedLinearGB"), memory.JOB_LINEAR_GB)
+        self.assertEqual(number("kMemoryReserveGB"), memory.RESERVE_GB)
+
+    def test_room(self):
+        room = partial(memory.check_room, "/s", wait=0)
+        room(available=lambda: 60, models=lambda _: ([], 0.0))
+        room(available=lambda: 20, models=lambda _: ([], 40.0))  # our own idle model is used again
+        with self.assertRaisesRegex(RuntimeError, "not enough free memory: 50 GB, and 54"):
+            room(available=lambda: 50, models=lambda _: ([], 0.0))
+        with self.assertRaisesRegex(RuntimeError, "and 64 GB"):
+            room(memory.JOB_LINEAR_GB, available=lambda: 60, models=lambda _: ([], 0.0))
+        with self.assertRaisesRegex(RuntimeError, "LTX alphagen"):
+            room(available=lambda: 100, models=lambda _: (["LTX alphagen"], 0.0))
+
+    def test_finds_other_tools_models(self):
+        with tempfile.TemporaryDirectory() as d:
+            for tool, pid in (("ltx-alphagen", os.getpid()), ("ltx-inpaint-still", os.getpid()), ("ltx-still-motion", 999999)):
+                os.makedirs(f"{d}/{tool}/run")
+                with open(f"{d}/{tool}/run/worker.sock.json", "w") as f:
+                    json.dump({"pid": pid, "vram_gb": 36.0}, f)
+            others, own = memory.loaded_models(f"{d}/ltx-inpaint-still/run/worker.sock", d + "/ltx-*/run/worker.sock.json")
+            self.assertEqual((others, own), (["LTX alphagen"], 36.0))
+
+    def test_watch(self):
+        for free, level, ends in (([50, 9, 50, 9, 50], 1, False), ([50, 9, 8], 1, True), ([50], 4, True), ([50], 2, False)):
+            readings, stopped = iter(free + [free[-1]] * 1000), []
+            watch = memory.Watch(lambda: stopped.append(1), lambda: next(readings), lambda: level, every=0.002)
+            time.sleep(0.15)
+            watch.close()
+            self.assertEqual((bool(watch.reason), len(stopped)), (ends, int(ends)), (free, level))
+
+    def test_the_model_has_a_limit(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "still_worker.py"), encoding="utf-8") as f:
+            self.assertIn("set_per_process_memory_fraction(min(1.0, memory.MODEL_LIMIT_GB", f.read())
+        self.assertEqual(still_worker.classify(RuntimeError("MPS backend out of memory (MPS allocated)"))[0], "oom")
+
+    def test_low_memory_ends_the_model_for_good(self):
+        import still_job
+
+        progress = mock.Mock(cancelled=lambda: False)
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/fake.py", "w") as f:  # says it is loading, then ignores everything until it is killed
+                f.write("import json, os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                        "path = sys.argv[sys.argv.index('--serve') + 1]\n"
+                        "json.dump({'pid': os.getpid(), 'state': 'loading'}, open(path + '.json', 'w'))\ntime.sleep(120)\n")
+            m = {"worker_socket": d + "/run/worker.sock", "worker_python": sys.executable, "worker": d + "/fake.py",
+                 "precision": "bf16", "model_dir": d, "embeddings": ""}
+            t0 = time.time()
+            low = partial(memory.Watch, available=lambda: 5.0 if time.time() - t0 > 2 else 80.0, level=lambda: 1, every=0.1)
+            with mock.patch.object(still_job.memory, "Watch", low):
+                guard = still_job.Guard()
+                try:
+                    still_job.ResidentWorker(m, {}, progress, guard)
+                except Exception:  # noqa: BLE001 - how it ends is the job's business; that it ends is this test's
+                    pass
+            with open(d + "/run/worker.sock.json") as f:
+                pid = json.load(f)["pid"]
+            self.assertTrue(guard.watch.reason.startswith("stopped to protect the Mac: only 5 GB"))
+            self.assertLess(time.time() - t0, 15)
+            state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            self.assertFalse(state and not state.startswith("Z"))
 
 
 if __name__ == "__main__":

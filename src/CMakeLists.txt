@@ -110,6 +110,7 @@ add_custom_target(bundle_resources ALL
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/worker/ltx_worker.py
           ${CMAKE_SOURCE_DIR}/worker/still_worker.py ${CMAKE_SOURCE_DIR}/worker/still_job.py
           ${CMAKE_SOURCE_DIR}/worker/still_open_folder.py ${CMAKE_SOURCE_DIR}/worker/still_llm.py
+          ${CMAKE_SOURCE_DIR}/worker/still_render.py
           ${BUNDLE_DIR}/Contents/Resources/worker/
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/helper ${BUNDLE_DIR}/Contents/Resources/helper
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/helper/licence.txt ${CMAKE_SOURCE_DIR}/LICENSE
@@ -129,3 +130,9 @@ target_include_directories(test_load_bundle PRIVATE ${OFX_DIR}/include)
 target_link_libraries(test_load_bundle PRIVATE dl)
 add_dependencies(test_load_bundle ${BUNDLE_NAME})
 add_test(NAME load_bundle COMMAND test_load_bundle ${BUNDLE_DIR}/Contents/MacOS/${BUNDLE_NAME}.ofx)
+# cvt1.32: the built bundle in a small OFX host (from LTX Inpaint Video): the frame is read only inside a render.
+add_executable(test_node ofx/tests/test_node.cpp ofx/tests/host/ofx_host.cpp)
+target_include_directories(test_node PRIVATE ofx/tests ofx/tests/host ${OFX_DIR}/include)
+target_link_libraries(test_node PRIVATE dl)
+add_dependencies(test_node ${BUNDLE_NAME} bundle_resources)
+add_test(NAME node COMMAND test_node ${BUNDLE_DIR}/Contents/MacOS/${BUNDLE_NAME}.ofx)

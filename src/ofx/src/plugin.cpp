@@ -5,9 +5,10 @@
 // LTX Inpaint Still: an OFX effect for Fusion that makes clean plate stills with the LTX
 // in/outpainting IC-LoRA. Based on the CVT port of LTX Alpha Gen (see CVT_PORT.md).
 //
-// Process reads one frame (the Reference Frame) of the picture and its mask, and starts a job in
-// its own process (worker/still_job.py), which shows the progress window. When the job ends, the
-// node holds the chosen plate on every frame, so it can go straight into a tracker.
+// Process has Fusion render this node at the Reference Frame and keeps the picture and its mask as they are
+// drawn (cvt1.32, from LTX Inpaint Video: see startReading and renderFrame), then starts a job in its own process
+// (worker/still_job.py), which shows the progress window. When the job ends, the node holds the chosen plate on
+// every frame, so it can go straight into a tracker.
 //
 // Facts about the Fusion host this relies on, tested with Alpha Gen: images are trimmed to their
 // Domain of Definition, so everything is placed on the frame's canvas; background setValue works;
@@ -21,10 +22,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -83,6 +86,8 @@ constexpr const char* kPSetupStatus = "setupStatus";
 constexpr const char* kPCollectLogs = "collectLogs";
 constexpr double kMemoryNeedGB = 42.0;  // measured: 41 to 49 GB reserved at HD on an M5 Max
 constexpr double kMemoryNeedLinearGB = 52.0;  // ACEScg or Linear sRGB: about 56 GB reserved, with the VAE at float32
+constexpr double kMemoryReserveGB = 12.0;  // cvt1.32: left for Fusion and the rest of the Mac (worker memory.py: RESERVE_GB)
+constexpr long kRenderQuietSeconds = 300;  // no frame for this long ends a reading; a heavy comp can take minutes for one
 constexpr int kMaxVariations = 8;
 constexpr int kMaxSeed = 1000000;
 
@@ -126,6 +131,7 @@ constexpr const char* kPNodeId = "nodeId";
 constexpr const char* kPReferenceSet = "referenceSet";
 constexpr const char* kPResult = "resultState";
 constexpr const char* kPTick = "refreshTick";
+constexpr const char* kPRead = "readToken";
 
 std::string resourcesDir() {
   Dl_info info{};
@@ -404,6 +410,49 @@ Result parseResult(const std::string& s) {
 
 std::atomic<unsigned> gJobSeq{0};
 
+// cvt1.32 (from LTX Inpaint Video cvt1.07): the frame is read only inside a render of this node. A button press that
+// fetched images froze Resolve (LTX Still Motion), and fetches from a thread of our own gave blank or wrong animated
+// masks (LTX Inpaint Video). The reading thread asks Fusion, through a script, to render this node at the frame with a
+// new readToken; render() keeps the picture and mask it draws with that token.
+struct Capture {
+  int frame = 0;
+  std::atomic<bool> stop{false};
+  std::atomic<long> answered{0};
+  std::mutex m;  // everything below
+  bool there = false;
+  int skipped = 0;
+  Canvas canvas;
+  std::vector<float> picture, maskValues;
+  std::string problem;
+};
+
+// By token, not by node: the host may render on a copy of the node.
+std::mutex gCaptureMutex;
+std::map<std::string, std::shared_ptr<Capture>> gCaptures;
+std::atomic<int> gCapturing{0};
+std::atomic<int> gDrawing{0};  // renders of any of these nodes going on right now
+
+struct Reading {
+  std::atomic<bool> cancel{false};
+  std::atomic<bool> gone{false};  // the node is being deleted: touch nothing of it
+  std::atomic<bool> done{false};
+  std::atomic<long> answered{0};
+};
+
+long nowSeconds() {
+  return long(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// What a job needs from the node's controls, taken in the button press: the reading thread never reads them.
+struct JobOptions {
+  bool llm = false;  // Copy for LLM instead of Process
+  int frame = 0;
+  std::string python, node, socket, modelDir, colour;
+  int method = 0, count = 1, seed = 1, scale = 0, grow = 16, blend = 1, dwab = 45;
+  std::string folder, name, prompt, work, cacheNote;
+  bool personCheck = true;
+};
+
 class InpaintStillEffect : public OFX::ImageEffect {
  public:
   explicit InpaintStillEffect(OfxImageEffectHandle handle) : ImageEffect(handle) {
@@ -438,6 +487,7 @@ class InpaintStillEffect : public OFX::ImageEffect {
     referenceSet_ = fetchBooleanParam(kPReferenceSet);
     result_ = fetchStringParam(kPResult);
     tick_ = fetchIntParam(kPTick);
+    read_ = fetchStringParam(kPRead);
     try {
       nodeIdParam_->getValue(nodeId_);
       if (nodeId_.empty()) {
@@ -456,6 +506,12 @@ class InpaintStillEffect : public OFX::ImageEffect {
   }
 
   ~InpaintStillEffect() override {
+    if (reading_) {
+      reading_->cancel = reading_->gone = true;
+      for (int i = 0; i < 30 && !reading_->done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (reading_->done) reader_.join();
+      else reader_.detach();  // stuck in the host: waiting here would freeze it
+    }
     stopFlag_ = true;
     if (watcher_.joinable()) watcher_.join();
     stopSetupWatcher();
@@ -565,7 +621,12 @@ class InpaintStillEffect : public OFX::ImageEffect {
   }
 
   void render(const OFX::RenderArguments& args) override {
+    struct Drawing {
+      Drawing() { ++gDrawing; }
+      ~Drawing() { --gDrawing; }
+    } drawing;
     LogScope scope(nodeId_);
+    if (gCapturing > 0) capture(args);
     std::unique_ptr<OFX::Image> out(dst_->fetchImage(args.time));
     if (!out) OFX::throwSuiteStatusException(kOfxStatFailed);
     if (onEditOrColorPage()) {  // the effect cannot be hidden there
@@ -604,6 +665,7 @@ class InpaintStillEffect : public OFX::ImageEffect {
     if (result.valid() && showingOriginal(args.time)) t = double(result.frame);
     OfxRangeD range;
     range.min = range.max = t;
+    if (gCapturing > 0) range.min = std::min(t, args.time), range.max = std::max(t, args.time);  // a reading needs its own frame
     frames.setFramesNeeded(*src_, range);
     range.min = range.max = args.time;
     frames.setFramesNeeded(*mask_, range);
@@ -769,6 +831,7 @@ class InpaintStillEffect : public OFX::ImageEffect {
   void showError(const std::string& msg) {
     LOGW("shown to the user: %s", msg.c_str());
     setText(status_, msg);
+    if (std::getenv("LTXIS_TEST")) return;  // the tests read Status
     // A window of its own: the Status field alone was missed, and the host's sendMessage showed
     // nothing. The text goes as an argument, so a path in it can't be read as a script.
     std::string err;
@@ -787,10 +850,11 @@ class InpaintStillEffect : public OFX::ImageEffect {
     return std::atof(jsonField(readFile(socket + ".json"), "vram_gb").c_str());
   }
 
-  // The picture and mask at a frame, as Process and Copy for LLM use them. False: the user has been told why.
-  bool readFrame(int frame, Canvas& canvas, std::vector<float>& picture, std::vector<float>& maskValues) {
-    const auto fail = [this](const std::string& msg) {
-      showError(msg);
+  // The picture and mask at a frame, as Process and Copy for LLM use them. Only inside a render of this node
+  // (capture, cvt1.32). False: `problem` says why.
+  bool readFrame(int frame, Canvas& canvas, std::vector<float>& picture, std::vector<float>& maskValues, std::string& problem) {
+    const auto fail = [&problem](const std::string& msg) {
+      problem = msg;
       return false;
     };
     const double t = double(frame);
@@ -839,6 +903,171 @@ class InpaintStillEffect : public OFX::ImageEffect {
     }
 
     return true;
+  }
+
+  // Part of a render: keeps the picture and mask if this render belongs to a reading. Only the whole frame at full
+  // size counts, since the viewer can ask for less at the same time.
+  void capture(const OFX::RenderArguments& args) {
+    std::string token;
+    read_->getValue(token);
+    std::shared_ptr<Capture> cap;
+    {
+      std::lock_guard<std::mutex> lock(gCaptureMutex);
+      const auto it = gCaptures.find(token);
+      if (it == gCaptures.end()) return;
+      cap = it->second;
+    }
+    if (cap->stop) return;
+    const int frame = int(std::lround(args.time));
+    if (frame != cap->frame || std::fabs(args.time - frame) > 1e-3) return;
+    cap->answered = nowSeconds();
+    {
+      std::lock_guard<std::mutex> lock(cap->m);
+      if (cap->there) return;
+    }
+    const OfxRectD whole = dst_->getRegionOfDefinition(args.time);
+    const OfxRectI& win = args.renderWindow;
+    if (std::fabs(args.renderScale.x - 1.0) > 1e-6 || std::fabs(args.renderScale.y - 1.0) > 1e-6 || win.x1 > std::ceil(whole.x1) ||
+        win.y1 > std::ceil(whole.y1) || win.x2 < std::floor(whole.x2) || win.y2 < std::floor(whole.y2)) {
+      std::lock_guard<std::mutex> lock(cap->m);
+      if (++cap->skipped == 1)
+        LOGI("read: frame %d came at scale %g, %d,%d to %d,%d of %g,%g to %g,%g: not used", frame, args.renderScale.x, win.x1,
+             win.y1, win.x2, win.y2, whole.x1, whole.y1, whole.x2, whole.y2);
+      return;
+    }
+    Canvas canvas;
+    std::vector<float> picture, maskValues;
+    std::string problem;
+    bool ok = false;
+    try {
+      ok = readFrame(frame, canvas, picture, maskValues, problem);
+    } catch (const std::exception& e) {
+      LOGW("read: frame %d: %s", frame, e.what());
+      return;
+    }
+    std::lock_guard<std::mutex> lock(cap->m);
+    if (cap->there) return;
+    if (!ok) {
+      cap->problem = problem, cap->stop = true;
+      return;
+    }
+    cap->canvas = canvas, cap->picture = std::move(picture), cap->maskValues = std::move(maskValues);
+    cap->there = true;
+  }
+
+  // Has Fusion render this node at the frame, and waits until `cap` has it. A script in its own process asks for the
+  // render (worker/still_render.py), because only scripting can start one. Only on the reading thread, which never
+  // reads or changes the node's controls here: changing a control between two of its own reads crashed Resolve
+  // (LTX Inpaint Video, 2026-12-11).
+  bool renderFrame(Reading& rd, const JobOptions& opt, const std::shared_ptr<Capture>& cap, std::string& err) {
+    const std::string token = randomId() + "-" + std::to_string(gJobSeq++);
+    const char* test = std::getenv("LTXIS_TEST_RENDER");  // the tests' own host renders
+    std::vector<std::string> command = {opt.python, "-I", "-B", resourcesDir() + "/worker/still_render.py"};
+    if (test) command = {"/bin/sh", test};
+    const std::string host = hostIsResolve() ? "resolve" : "fusion";
+    cap->answered = nowSeconds();
+    {
+      std::lock_guard<std::mutex> lock(gCaptureMutex);
+      gCaptures[token] = cap;
+    }
+    ++gCapturing;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto argv = command;
+    for (const std::string& a : {host, opt.node, token, std::to_string(cap->frame), std::to_string(cap->frame)}) argv.push_back(a);
+    WorkerProcess proc;
+    std::string said;
+    err.clear();
+    bool running = proc.start(argv, cleanEnvironment(), err);
+    const bool started = running;
+    std::vector<std::string> lines;
+    while (running && err.empty()) {
+      lines.clear();
+      running = proc.readLines(200, lines);
+      for (const std::string& l : lines)
+        if (l.rfind("LTXIS ", 0) == 0) said = l.substr(6);
+      rd.answered = long(cap->answered);
+      const long quiet = nowSeconds() - cap->answered;
+      if (rd.cancel) {
+        err = "Stopped.";
+      } else if (quiet > kRenderQuietSeconds) {
+        err = "Fusion rendered nothing for " + std::to_string(quiet / 60) + " minutes, so the reading was stopped.";
+      } else {
+        std::lock_guard<std::mutex> lock(cap->m);
+        err = cap->problem;
+      }
+    }
+    cap->stop = true;
+    if (started) {
+      if (running) {
+        proc.kill();
+        auto abort = command;  // killing the script doesn't end the render it asked for
+        for (const std::string& a : {host, opt.node, std::string("--abort")}) abort.push_back(a);
+        std::string ignored;
+        launchDetached(abort, cleanEnvironment(), ignored);
+      }
+      proc.wait();
+    }
+    {
+      std::lock_guard<std::mutex> lock(gCaptureMutex);
+      gCaptures.erase(token);
+    }
+    --gCapturing;
+    std::lock_guard<std::mutex> lock(cap->m);
+    LOGI("read: frame %d %s, %d not used, %.1f s; %s %s", cap->frame, cap->there ? "came" : "did not come", cap->skipped,
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), said.c_str(), err.c_str());
+    if (!err.empty()) return false;
+    if (cap->there) return true;
+    if (said.rfind("PROBLEM ", 0) == 0) err = "Fusion could not render the frame: " + said.substr(8) + ".";
+    else
+      err = "Fusion did not render frame " + std::to_string(cap->frame) +
+            ". Is Reference Frame inside the comp? Use Current Frame sets it to the frame on screen.";
+    return false;
+  }
+
+  // Starts reading on its own thread, which asks Fusion for a render (renderFrame), then starts the job. Nothing is
+  // read in the button press itself: reading there makes the host wait for whatever it is drawing, the drawing can
+  // wait for the press, and the whole app freezes. It waits until no node of ours has been drawn for a second.
+  void startReading(const JobOptions& opt) {
+    if (reading_ && !reading_->done) {
+      const long quiet = nowSeconds() - reading_->answered;
+      if (quiet < kRenderQuietSeconds + 30) return setText(status_, "Already reading the frame: wait a moment.");
+      return showError("Fusion has not answered for " + std::to_string(quiet) + " seconds. Save your project under a new name and "
+                       "restart the app. Nothing is being processed.");
+    }
+    if (reader_.joinable()) reader_.join();  // the last one, which is done
+    setText(status_, "Reading frame " + std::to_string(opt.frame) + ". Fusion renders it now, so don't play or scrub until this changes.");
+    auto rd = reading_ = std::make_shared<Reading>();
+    rd->answered = nowSeconds();
+    reader_ = std::thread([this, rd, opt]() {
+      LogScope scope(opt.node);
+      std::string problem;
+      try {
+        for (int still = 0, waited = 0; still < 10 && !rd->cancel; ++waited) {
+          still = gDrawing > 0 ? 0 : still + 1;
+          if (waited > 600) {
+            problem = "The viewer was still drawing after a minute, so nothing was read. Try again when it is done.";
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (rd->cancel) problem = "Stopped.";
+        rd->answered = nowSeconds();
+        if (problem.empty()) {
+          auto cap = std::make_shared<Capture>();
+          cap->frame = opt.frame;
+          if (renderFrame(*rd, opt, cap, problem) && !rd->gone) {
+            std::lock_guard<std::mutex> lock(cap->m);
+            opt.llm ? launchLlm(opt, cap->canvas, cap->picture, cap->maskValues, problem)
+                    : launchJob(opt, cap->canvas, cap->picture, cap->maskValues, problem);
+          }
+        }
+      } catch (const std::exception& e) {
+        LOGE("reading FAILED: %s", e.what());
+        problem = std::string("Could not read the frame (") + e.what() + "): see the log.";
+      }
+      if (!rd->gone && !problem.empty()) problem == "Stopped." ? setText(status_, problem) : showError(problem);
+      rd->done = true;
+    });
   }
 
   bool stageFrame(const Canvas& canvas, const std::vector<float>& picture, const std::vector<float>& maskValues,
@@ -1038,33 +1267,79 @@ class InpaintStillEffect : public OFX::ImageEffect {
     return chooseCacheFolder(chosen, cacheRoot(), note);
   }
 
-  void copyForLlm(double time) {
-    if (onEditOrColorPage()) return showError("LTX Inpaint Still works on the Fusion page only.");
-    if (!src_->isConnected()) return showError("Connect a picture to the yellow Image input.");
-    const std::string python = sharedSetting("ltx_python");
+  // Another LTX tool with its model loaded (cvt1.32, as LTX Inpaint Video). Two models at once can use up the Mac's memory.
+  std::string otherModelLoaded() {
+    for (const char* tool : {"ltx-alphagen", "ltx-inpaint-video", "ltx-still-motion"}) {
+      const std::string info = readFile(homeDir() + "/.cache/" + tool + "/run/worker.sock.json");
+      const int pid = std::atoi(jsonField(info, "pid").c_str());
+      if (pid > 0 && kill(pid, 0) == 0)
+        return !std::strcmp(tool, "ltx-alphagen") ? "LTX Alpha Gen" : !std::strcmp(tool, "ltx-inpaint-video") ? "LTX Inpaint Video" : "LTX Still Motion";
+    }
+    return "";
+  }
+
+  // Everything a job needs from the controls, read here in the button press. False: the user has been told why.
+  bool gatherOptions(double time, bool llm, JobOptions& opt) {
+    if (onEditOrColorPage()) return showError("LTX Inpaint Still works on the Fusion page only."), false;
+    if (!src_->isConnected()) return showError("Connect a picture to the yellow Image input."), false;
+    opt.llm = llm;
+    opt.node = nodeId_;
+    opt.python = sharedSetting("ltx_python");
     struct stat st {};
-    if (python.empty() || stat(python.c_str(), &st) != 0)
-      return showError("The LTX runtime was not found: press Download in the Setup section.");
+    if (opt.python.empty() || stat(opt.python.c_str(), &st) != 0)
+      return showError("The LTX runtime was not found: press Download in the Setup section."), false;
+    opt.colour = colourId();
     bool chosen = false;
-    const int frame = frameToUse(time, chosen);
-    Canvas canvas;
-    std::vector<float> picture, maskValues;
-    if (!readFrame(frame, canvas, picture, maskValues)) return;
+    opt.frame = frameToUse(time, chosen);
+    if (!llm && !chosen) {  // first Process: the frame on screen
+      reference_->setValue(opt.frame);
+      referenceSet_->setValue(true);
+    }
+    opt.work = workFolder(opt.cacheNote);
+    if (llm) return true;
+    modelDir_->getValue(opt.modelDir);
+    while (opt.modelDir.size() > 1 && opt.modelDir.back() == '/') opt.modelDir.pop_back();
+    opt.socket = cacheRoot() + "/run/worker.sock";
+    dwab_->getValue(opt.dwab);
+    method_->getValue(opt.method);
+    variations_->getValue(opt.count);
+    seed_->getValue(opt.seed);
+    workScale_->getValue(opt.scale);
+    grow_->getValue(opt.grow);
+    blend_->getValue(opt.blend);
+    prompt_->getValue(opt.prompt);
+    personCheck_->getValue(opt.personCheck);
+    folder_->getValue(opt.folder);
+    name_->getValue(opt.name);
+    return true;
+  }
+
+  void copyForLlm(double time) {
+    JobOptions opt;
+    if (gatherOptions(time, true, opt)) startReading(opt);
+  }
+
+  // On the reading thread, once the frame is read: stages it for still_llm.py, which makes the picture and the message.
+  void launchLlm(const JobOptions& opt, const Canvas& canvas, const std::vector<float>& picture,
+                 const std::vector<float>& maskValues, std::string& problem) {
     const std::string id = std::to_string(getpid()) + "-" + std::to_string(gJobSeq++);
     const std::string picturePath = stagingDir() + "/ltxis_llm_" + id + "_picture.bin";
     const std::string maskPath = stagingDir() + "/ltxis_llm_" + id + "_mask.bin";
-    std::string err, note;
-    const std::string work = workFolder(note);
-    if (!stageFrame(canvas, picture, maskValues, picturePath, maskPath, err)) return showError(err);
-    if (!launchDetached({python, "-I", "-B", resourcesDir() + "/worker/still_llm.py", picturePath, maskPath,
-                         std::to_string(frame), work, colourId()},
+    std::string err;
+    if (!stageFrame(canvas, picture, maskValues, picturePath, maskPath, err)) {
+      problem = err;
+      return;
+    }
+    if (!launchDetached({opt.python, "-I", "-B", resourcesDir() + "/worker/still_llm.py", picturePath, maskPath,
+                         std::to_string(opt.frame), opt.work, opt.colour},
                         cleanEnvironment({"LTXAG_LOG_LEVEL=info"}), err)) {
       unlink(picturePath.c_str());
       unlink(maskPath.c_str());
-      return showError("Could not start Copy for LLM: " + err);
+      problem = "Could not start Copy for LLM: " + err;
+      return;
     }
-    setText(status_, "Copied for LLM from frame " + std::to_string(frame) + ": see the message." +
-                         (note.empty() ? "" : " " + note));
+    setText(status_, "Copied for LLM from frame " + std::to_string(opt.frame) + ": see the message." +
+                         (opt.cacheNote.empty() ? "" : " " + opt.cacheNote));
   }
 
   void process(double time) {
@@ -1076,7 +1351,6 @@ class InpaintStillEffect : public OFX::ImageEffect {
       }
     }
     if (onEditOrColorPage()) return showError("LTX Inpaint Still works on the Fusion page only.");
-    if (!src_->isConnected()) return showError("Connect a picture to the yellow Image input.");
     const SetupState setup = setupState();
     if (!setup.ready())
       return showError(setup.licenceAccepted ? "The models aren't installed yet: paste your Hugging Face token in the Setup section and press Download."
@@ -1084,35 +1358,44 @@ class InpaintStillEffect : public OFX::ImageEffect {
     std::string modelDir;
     modelDir_->getValue(modelDir);
     while (modelDir.size() > 1 && modelDir.back() == '/') modelDir.pop_back();
-    const std::string python = sharedSetting("ltx_python");
     struct stat st {};
-    if (python.empty() || stat(python.c_str(), &st) != 0)
-      return showError("The LTX runtime was not found: press Download in the Setup section.");
     const std::string lora = modelDir + "/loras/ltx-2.3-22b-ic-lora-in-outpainting-0.9.safetensors";
     if (stat(lora.c_str(), &st) != 0) return showError("The inpainting LoRA is missing: " + lora);
-    const std::string socket = cacheRoot() + "/run/worker.sock";
+    const std::string other = otherModelLoaded();
+    if (!other.empty())
+      return showError(other + " still has its model loaded. Two at once can use up the Mac's memory. Press Release Memory in "
+                       "that node, or wait 5 minutes.");
     const VramInfo mem = queryVram();
-    const double available = mem.freeGB + workerHeldGB(socket);
+    const double available = mem.freeGB + workerHeldGB(cacheRoot() + "/run/worker.sock");
     const bool linearColour = colourId() != kColourIds[0];
-    const double memoryNeed = linearColour ? kMemoryNeedLinearGB : kMemoryNeedGB;
-    if (mem.ok && available < memoryNeed) {
-      char b[160];
-      std::snprintf(b, sizeof b, "Not enough free memory: %.0f GB, about %.0f GB needed. Is LTX Alpha Gen still running?",
-                    available, memoryNeed);
+    const double memoryNeed = (linearColour ? kMemoryNeedLinearGB : kMemoryNeedGB) + kMemoryReserveGB;
+    if (mem.ok && available < memoryNeed) {  // checked again by the job, before it loads anything
+      char b[300];
+      std::snprintf(b, sizeof b, "Not enough free memory: %.0f GB, and %.0f GB is needed to be safe. Purge Fusion's cache or "
+                    "close other apps, then press Process again.", available, memoryNeed);
       return showError(b);
     }
+    JobOptions opt;
+    if (gatherOptions(time, false, opt)) startReading(opt);
+  }
 
-    bool chosen = false;
-    int frame = frameToUse(time, chosen);
-    if (!chosen) {  // first Process: the frame on screen
-      reference_->setValue(frame);
-      referenceSet_->setValue(true);
+  // On the reading thread, once the frame is read: stages it and starts the job (worker/still_job.py).
+  void launchJob(const JobOptions& opt, const Canvas& canvas, const std::vector<float>& picture,
+                 const std::vector<float>& maskValues, std::string& problem) {
+    {
+      std::lock_guard<std::mutex> lock(jobMutex_);
+      if (jobRunning_) {
+        problem = "Already processing: use Cancel in the progress window first.";
+        return;
+      }
+      jobRunning_ = true;
     }
-
-    Canvas canvas;
-    std::vector<float> picture, maskValues;
-    if (!readFrame(frame, canvas, picture, maskValues)) return;
-
+    const auto fail = [this, &problem](const std::string& why) {
+      problem = why;
+      std::lock_guard<std::mutex> lock(jobMutex_);
+      jobRunning_ = false;
+    };
+    const int frame = opt.frame;
     const std::string jobId = std::to_string(getpid()) + "-" + std::to_string(gJobSeq++) + "-" +
                               std::to_string(std::time(nullptr));
     const std::string staging = stagingDir();
@@ -1120,32 +1403,18 @@ class InpaintStillEffect : public OFX::ImageEffect {
     const std::string maskPath = staging + "/ltxis_job_" + jobId + "_mask.bin";
     const std::string manifest = staging + "/ltxis_job_" + jobId + ".json";
     std::string err;
-    if (!stageFrame(canvas, picture, maskValues, picturePath, maskPath, err)) return showError(err);
+    if (!stageFrame(canvas, picture, maskValues, picturePath, maskPath, err)) return fail(err);
 
-    int methodIndex = 0, count = 1, seed = 1, scaleIndex = 0, grow = 16, blend = 1, dwabLevel = 45;
-    dwab_->getValue(dwabLevel);
-    method_->getValue(methodIndex);
-    variations_->getValue(count);
-    seed_->getValue(seed);
-    workScale_->getValue(scaleIndex);
-    grow_->getValue(grow);
-    blend_->getValue(blend);
-    std::string folder, name, promptText;
-    bool personCheck = true;
-    prompt_->getValue(promptText);
-    personCheck_->getValue(personCheck);
-    folder_->getValue(folder);
-    name_->getValue(name);
-    const std::string method = kMethodIds[std::min(std::max(methodIndex, 0), 1)];
-    std::string cacheNote;
-    const std::string work = workFolder(cacheNote);
-    const std::string plateDir = work + "/plates/" + nodeId_;
+    const int count = opt.count, seed = opt.seed;
+    const std::string method = kMethodIds[std::min(std::max(opt.method, 0), 1)];
+    const std::string plateDir = opt.work + "/plates/" + opt.node;
     // The same empty-prompt embedding as Alpha Gen, if it is there; the worker builds it if not.
+    struct stat st {};
     std::string embeddings = homeDir() + "/.cache/ltx-alphagen/mattes/prompt-empty.safetensors";
     if (stat(embeddings.c_str(), &st) != 0) embeddings = cacheRoot() + "/prompt-empty.safetensors";
 
     std::ostringstream js;
-    js << "{\"job_id\":" << jsonStr(jobId) << ",\"node_id\":" << jsonStr(nodeId_) << ",\"picture\":"
+    js << "{\"job_id\":" << jsonStr(jobId) << ",\"node_id\":" << jsonStr(opt.node) << ",\"picture\":"
        << jsonStr(picturePath) << ",\"mask\":" << jsonStr(maskPath) << ",\"method\":" << jsonStr(method)
        << ",\"seeds\":[";
     std::string seeds;
@@ -1153,15 +1422,15 @@ class InpaintStillEffect : public OFX::ImageEffect {
       js << (i ? "," : "") << seed + i;
       seeds += (i ? "," : "") + std::to_string(seed + i);
     }
-    js << "],\"work_scale\":" << kScales[std::min(std::max(scaleIndex, 0), 2)] << ",\"grow\":" << grow
-       << ",\"blend\":" << blend << ",\"frame\":" << frame << ",\"name\":" << jsonStr(name)  // empty: the comp's name
-       << ",\"out_dir\":" << jsonStr(plateDir) << ",\"plate_folder\":" << jsonStr(folder)
-       << ",\"prompt\":" << jsonStr(promptText) << ",\"person_check\":" << (personCheck ? "true" : "false")
-       << ",\"input_colour\":" << jsonStr(colourId()) << ",\"work_root\":" << jsonStr(work) << ",\"cache_note\":" << jsonStr(cacheNote)
-       << ",\"dwab_level\":" << dwabLevel << ",\"cache_root\":"
+    js << "],\"work_scale\":" << kScales[std::min(std::max(opt.scale, 0), 2)] << ",\"grow\":" << opt.grow
+       << ",\"blend\":" << opt.blend << ",\"frame\":" << frame << ",\"name\":" << jsonStr(opt.name)  // empty: the comp's name
+       << ",\"out_dir\":" << jsonStr(plateDir) << ",\"plate_folder\":" << jsonStr(opt.folder)
+       << ",\"prompt\":" << jsonStr(opt.prompt) << ",\"person_check\":" << (opt.personCheck ? "true" : "false")
+       << ",\"input_colour\":" << jsonStr(opt.colour) << ",\"work_root\":" << jsonStr(opt.work) << ",\"cache_note\":" << jsonStr(opt.cacheNote)
+       << ",\"dwab_level\":" << opt.dwab << ",\"cache_root\":"
        << jsonStr(cacheRoot()) << ",\"worker\":" << jsonStr(resourcesDir() + "/worker/still_worker.py")
-       << ",\"worker_python\":" << jsonStr(python) << ",\"worker_socket\":" << jsonStr(socket)
-       << ",\"model_dir\":" << jsonStr(modelDir) << ",\"embeddings\":" << jsonStr(embeddings)
+       << ",\"worker_python\":" << jsonStr(opt.python) << ",\"worker_socket\":" << jsonStr(opt.socket)
+       << ",\"model_dir\":" << jsonStr(opt.modelDir) << ",\"embeddings\":" << jsonStr(embeddings)
        << ",\"precision\":\"" << (sharedSetting("transformer_fp16") == "1" ? "fp16" : "bf16") << "\""
        << ",\"host_pid\":" << getpid() << ",\"host\":\"" << (hostIsResolve() ? "resolve" : "fusion") << "\""
        << ",\"title\":" << jsonStr(std::string(kPluginLabel) + " - frame " + std::to_string(frame)) << "}";
@@ -1170,22 +1439,18 @@ class InpaintStillEffect : public OFX::ImageEffect {
       mf << js.str();
     }
     chmod(manifest.c_str(), 0600);
-    if (!launchDetached({python, "-I", "-B", resourcesDir() + "/worker/still_job.py", manifest},
+    if (!launchDetached({opt.python, "-I", "-B", resourcesDir() + "/worker/still_job.py", manifest},
                         cleanEnvironment({"LTXAG_LOG_LEVEL=info"}), err)) {
       unlink(picturePath.c_str());
       unlink(maskPath.c_str());
       unlink(manifest.c_str());
-      return showError("Could not start processing: " + err);
+      return fail("Could not start processing: " + err);
     }
     const std::string statusPath = cacheRoot() + "/jobs/" + jobId + ".json";
     LOGI("process: job %s frame %d %s seeds %s canvas %s", jobId.c_str(), frame, method.c_str(), seeds.c_str(),
          formatCanvas(canvas).c_str());
     setText(status_, "Processing frame " + std::to_string(frame));
     const std::string head = std::to_string(frame) + "|" + method + "|" + seeds + "|" + formatCanvas(canvas) + "|";
-    {
-      std::lock_guard<std::mutex> lock(jobMutex_);
-      jobRunning_ = true;
-    }
     stopFlag_ = true;
     if (watcher_.joinable()) watcher_.join();
     stopFlag_ = false;
@@ -1275,6 +1540,9 @@ class InpaintStillEffect : public OFX::ImageEffect {
   OFX::IntParam* dwab_ = nullptr;
   OFX::StringParam* name_ = nullptr;
   OFX::StringParam* modelDir_ = nullptr;
+  OFX::StringParam* read_ = nullptr;
+  std::shared_ptr<Reading> reading_;
+  std::thread reader_;
   OFX::StringParam* nodeIdParam_ = nullptr;
   OFX::BooleanParam* referenceSet_ = nullptr;
   OFX::StringParam* result_ = nullptr;
@@ -1541,6 +1809,7 @@ class InpaintStillFactory : public OFX::PluginFactoryHelper<InpaintStillFactory>
     labelled(desc.definePushButtonParam(kPWebsite), "Creative Video Tips", "Open creativevideotips.com.", setup);
 
     hidden(desc.defineStringParam(kPNodeId))->setDefault("");
+    hidden(desc.defineStringParam(kPRead))->setDefault("");  // set by the reading script; a change makes Fusion draw again
     hidden(desc.defineBooleanParam(kPReferenceSet))->setDefault(false);
     auto* result = hidden(desc.defineStringParam(kPResult));
     result->setDefault("");

@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from ltxag_worker import oslayer  # noqa: E402
 from ltxag_worker.log import Logger  # noqa: E402
-from ltxis_worker import exr, fill, fusion_link, person, prompt  # noqa: E402
+from ltxis_worker import exr, fill, fusion_link, memory, person, prompt  # noqa: E402
 
 log = Logger("job")
 EOF_LINE = None
@@ -118,10 +118,30 @@ class Progress:
         self.win.close(wait=5)
 
 
+class Guard:
+    """cvt1.32, from LTX Inpaint Video: ends whichever model process is running, from any thread, if memory runs low
+    (see memory.py)."""
+
+    def __init__(self) -> None:
+        self.kill = None  # what to call; set while a model process runs
+        self.watch = memory.Watch(self._stop)
+
+    def _stop(self) -> None:
+        log.error(f"memory watch: {self.watch.reason}")
+        if self.kill:
+            self.kill()
+
+    def check(self) -> None:
+        if self.watch.reason:
+            raise RuntimeError(self.watch.reason)
+
+
 class ResidentWorker:
     """Starts the resident worker when needed, then streams one job from it."""
 
-    def __init__(self, m: dict, job: dict, progress: Progress) -> None:
+    def __init__(self, m: dict, job: dict, progress: Progress, guard: Guard) -> None:
+        guard.kill = self.kill
+        self.guard = guard
         self.sock_path = m["worker_socket"]
         self.info_path = self.sock_path + ".json"
         self.m, self.progress = m, progress
@@ -200,6 +220,7 @@ class ResidentWorker:
         while time.time() < deadline:
             if self.progress.cancelled():
                 raise KeyboardInterrupt
+            self.guard.check()  # the watch ended the model while it loaded
             info = self._info()
             if info.get("state") == "failed":
                 raise RuntimeError(f"the worker failed to load: {info.get('message')}")
@@ -278,7 +299,7 @@ def stop_idle_worker(socket_path: str) -> None:
             time.sleep(0.2)
 
 
-def encode_prompt(m: dict, text: str, path: str, progress: Progress) -> None:
+def encode_prompt(m: dict, text: str, path: str, progress: Progress, guard: Guard) -> None:
     """Runs the text encoder in its own process. Raises if it fails; KeyboardInterrupt on Cancel."""
     if prompt.needs_room_first():
         stop_idle_worker(m["worker_socket"])
@@ -290,12 +311,15 @@ def encode_prompt(m: dict, text: str, path: str, progress: Progress) -> None:
         proc = subprocess.Popen([m["worker_python"], "-I", "-B", m["worker"], "--model-dir", m["model_dir"],
                                  "--encode-prompt", text, "--out", path], stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=subprocess.STDOUT)
+        guard.kill = proc.kill
         while proc.poll() is None:
             if progress.cancelled():
                 proc.kill()
                 proc.wait()
                 raise KeyboardInterrupt
             time.sleep(0.2)
+    guard.kill = None
+    guard.check()
     if proc.returncode != 0 or not os.path.exists(path):
         raise RuntimeError(f"could not read the prompt (exit {proc.returncode}); see run/prompt.out")
     log.info(f"prompt encoded in {time.time() - t0:.1f} s: {path}")
@@ -356,13 +380,19 @@ def main() -> int:
     next_seed = None
     rejected: list[str] = []
     person_note = ""
+    guard = None
+    job_gb = memory.JOB_GB if job["input_colour"] == "as_is" else memory.JOB_LINEAR_GB
     try:
+        if not stand_in:
+            guard = Guard()
         text = prompt.clean(m.get("prompt", ""))
         if text and not stand_in:
             job["prompt_embedding"] = prompt.embedding_path(m.get("work_root") or m["cache_root"], text, m["model_dir"])
             log.info(f"prompt: {len(text)} characters")  # support logs get sent to people; the words stay out
             if not os.path.exists(job["prompt_embedding"]):
-                encode_prompt(m, text, job["prompt_embedding"], progress)
+                progress.note = "Checking memory"
+                memory.check_room(m["worker_socket"], job_gb)
+                encode_prompt(m, text, job["prompt_embedding"], progress, guard)
         if m.get("person_check") and not stand_in:
             progress.note = "Getting the person check ready"
             job["person_helper"], why = person.helper_path(m["cache_root"])
@@ -370,7 +400,11 @@ def main() -> int:
             if why:
                 person_note = f"Stills were not checked for people: {why}."
                 log.warn(person_note)
-        worker = StandIn(m, job) if stand_in else ResidentWorker(m, job, progress)
+        if not stand_in:
+            progress.note = "Checking memory"
+            memory.check_room(m["worker_socket"], job_gb)
+            guard.check()
+        worker = StandIn(m, job) if stand_in else ResidentWorker(m, job, progress, guard)
         progress.plate_t0 = time.time()
     except KeyboardInterrupt:
         state, message = "cancelled", "cancelled"
@@ -388,6 +422,8 @@ def main() -> int:
         except queue.Empty:
             continue
         if line is EOF_LINE:
+            if guard and guard.watch.reason:
+                state, message = "failed", guard.watch.reason
             break
         if line.startswith("step "):
             with progress.lock:
@@ -429,6 +465,11 @@ def main() -> int:
         else:
             log.warn(f"worker output: {line}")
     ticking.set()
+    if guard:
+        if guard.watch.reason and state != "cancelled":
+            state, message = "failed", guard.watch.reason
+        log.info(f"memory: lowest free {guard.watch.lowest:.0f} GB")
+        guard.watch.close()
     progress.close()
     if state == "done" and rejected and not paths:
         state = "failed"
@@ -448,7 +489,9 @@ def main() -> int:
         if where:  # never fails the job: the stills are made, and the node can show them
             status.write("running", "Saving stills")
             convert, why = dwab_converter(m)
-            paths, note = fusion_link.deliver(where, m.get("host", "fusion"), m.get("node_id", ""), paths, convert, why)
+            # cvt1.32: the prompt goes in each new Loader's Comments, as Nano Banana does
+            paths, note = fusion_link.deliver(where, m.get("host", "fusion"), m.get("node_id", ""), paths, convert, why,
+                                              comment=prompt.clean(m.get("prompt", "")))
             log.info(f"delivered: {paths}; {note or 'all as asked'}")
             if note:
                 message += " " + note

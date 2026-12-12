@@ -6,11 +6,11 @@ From [Creative Video Tips](https://creativevideotips.com), created by Chadwick. 
 
 ## Download
 
-### [Download the installer: LTXInpaintStill-1.31.pkg](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.31/LTXInpaintStill-1.31.pkg)
+### [Download the installer: LTXInpaintStill-1.32.pkg](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.32/LTXInpaintStill-1.32.pkg)
 
-### [Download the guide (PDF)](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.31/LTX_Inpaint_Still_Guide.pdf)
+### [Download the guide (PDF)](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.32/LTX_Inpaint_Still_Guide.pdf)
 
-### [Download the outpainting macro](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.31/cvt_LTXOutpaintCanvas.setting)
+### [Download the outpainting macro](https://github.com/creativevideotips/cvt-ltx-inpaint-still/releases/download/v1.32/cvt_LTXOutpaintCanvas.setting)
 
 ![A wipe across a stairs shot: the man on the left, and the still with him removed on the right, with the mask drawn around him](ltx_inpaint_still_wipe.jpg)
 
@@ -55,7 +55,7 @@ The token is used for that download and never stored. Every file is checked agai
 1. Connect your picture to the **yellow** input and a mask to the **green** input. White is the area to fill.
 2. Set **Input Colour**: **As Is (Rec.709, faster)**, **ACEScg** or **Linear sRGB**. Convert log footage with a CST first.
 3. Go to the frame you want and press **Process**. Progress and Cancel appear in their own window.
-4. Each still is saved to **Stills Folder** and loaded back on its own Loader. **Show Variation** picks which still the node shows.
+4. Each still is saved to **Stills Folder** and loaded back on its own Loader, to the left of the node, named with the tool type first (`Loader_sh010_LTXStill_f01032_A`) and with your prompt in its Comments. **Show Variation** picks which still the node shows.
 
 ![The node with a plate on yellow and a mask on green, and its controls in the Inspector](ltx_inpaint_still_inspector.jpg)
 
@@ -93,7 +93,7 @@ Measured on an M5 Max with 128 GB, HD, ACEScg:
 | 3 | about 4:25 | about 3:25 |
 | 6 | about 7:30 | about 6:45 |
 
-Only the 6-variation first run was timed whole, on 1.30; the others are worked out from it, less the 5 seconds or so a still that 1.31 saves. The model stays loaded for 5 minutes after a job, and **Release Memory** unloads it right away.
+Only the 6-variation first run was timed whole, on 1.30; the others are worked out from it, less the 5 seconds or so a still that 1.31 saves. The model stays loaded for 5 minutes after a job, and **Release Memory** unloads it right away. To keep your Mac safe, Process needs about 54 GB free (64 GB in ACEScg or Linear sRGB), only one LTX model is loaded at a time across the LTX tools, and a job is stopped if free memory falls below 10 GB.
 
 ## What's where
 

@@ -79,32 +79,38 @@ say("COMP " .. (comp:GetAttrs().COMPS_FileName or ""))
 """ + clip
 
 
-# The first row below the node with room for the whole batch, so a later Process never stacks its
-# Loaders on the last ones. Tools can sit anywhere once they have been dragged, so this measures
-# overlap in the flow's units instead of comparing grid cells. A tool is about 1 wide, and with its
-# thumbnail showing about 1.6 tall, and more when a long name wraps, so rows are 3 apart.
+# cvt1.32 (Chadwick's layout, as LTX Inpaint Video and Nano Banana): the Loaders go to the left of the node and a
+# little lower, 1.5 below it, the last one 2 left of it and the others further left, so the stills flow right toward
+# the chain. If that place is taken the row moves further down, never onto the chain or an earlier batch. Tools can
+# sit anywhere once they have been dragged, so this measures overlap in the flow's units instead of comparing grid
+# cells. A tool is about 1 wide, and with its thumbnail showing about 1.6 tall, so other tools need 1.7 of room. Stills
+# from an earlier Process sit 3 apart: at 2 their thumbnails touched (Chadwick, 2026-12-12).
 ROW_FOR_LUA = """
+local function columnFor(x, count, i) return x - 2 - (count - i) end
 local function rowFor(x, y, count, taken)
-  local row = y + 3
+  local row = y + 1.5
   while true do
     local free = true
     for i = 1, count do
       for _, t in ipairs(taken) do
-        if math.abs(t[1] - (x + 1 + i)) < 1.05 and math.abs(t[2] - row) < 3 then free = false end
+        local room = t[3] and 3 or 1.7
+        if math.abs(t[1] - columnFor(x, count, i)) < 1.05 and math.abs(t[2] - row) < room then free = false end
       end
     end
     if free then return row end
-    row = row + 3
+    row = row + 1
   end
 end
 """
 
 
-def loaders_lua(host: str, node_id: str, plates: list[tuple[str, str]], dry_run: bool = False) -> str:
-    """dry_run only reports where each Loader would go, and changes nothing in the comp."""
+def loaders_lua(host: str, node_id: str, plates: list[tuple[str, str]], dry_run: bool = False, comment: str = "") -> str:
+    """dry_run only reports where each Loader would go, and changes nothing in the comp. comment goes in each new
+    Loader's Comments (Settings tab): the prompt the stills were made with (cvt1.32)."""
     entries = ",\n".join(f"{{{lua_string(path)}, {lua_string(name)}}}" for path, name in plates)
     return _lua_header(host, node_id) + f"""
 local plates = {{{entries}}}
+local comment = {lua_string(comment)}
 local attrs = comp:GetAttrs()
 local first, last = attrs.COMPN_GlobalStart, attrs.COMPN_GlobalEnd
 local flow = comp.CurrentFrame and comp.CurrentFrame.FlowView
@@ -114,14 +120,15 @@ if flow then
   x, y = flow:GetPos(node)
   for _, t in pairs(comp:GetToolList(false)) do
     local tx, ty = flow:GetPos(t)
-    if tx then taken[#taken + 1] = {{tx, ty}} end
+    -- the third value marks a still's Loader from an earlier Process, which gets more room
+    if tx then taken[#taken + 1] = {{tx, ty, string.find(t:GetAttrs().TOOLS_Name, "_LTXStill_", 1, true) ~= nil}} end
   end
   flow:Select()  -- a tool added beside a selected one is wired into its chain
 end
 {ROW_FOR_LUA}
 local row = rowFor(x, y, #plates, taken)
 if {str(dry_run).lower()} then
-  for i, plate in ipairs(plates) do say("WOULD " .. plate[2] .. " " .. (x + 1 + i) .. "," .. row) end
+  for i, plate in ipairs(plates) do say("WOULD " .. plate[2] .. " " .. columnFor(x, #plates, i) .. "," .. row) end
   os.exit(0)
 end
 comp:Lock()
@@ -129,8 +136,12 @@ for i, plate in ipairs(plates) do
   local path, name = plate[1], plate[2]
   local loader = comp:FindTool(name)
   if not loader then
-    loader = comp:AddTool("Loader", x + 1 + i, row)
+    local px = columnFor(x, #plates, i)
+    loader = comp:AddTool("Loader", px, row)
+    -- AddTool cuts a half unit off toward zero (measured with LTX Inpaint Video, 2026-12-12); SetPos keeps it.
+    if flow then flow:SetPos(loader, px, row) flow:Select() end
     loader:SetAttrs({{TOOLS_Name = name}})
+    if comment ~= "" then loader:SetInput("Comments", comment) end
   end
   loader.Clip[fu.TIME_UNDEFINED] = comp:ReverseMapPath(path)
   loader.Loop[fu.TIME_UNDEFINED] = 1  -- one frame, repeated: the still holds across the comp
@@ -142,6 +153,53 @@ comp:Unlock()
 """
 
 
+# cvt1.32, measured in Resolve 2026-12-12: the render also moves Resolve's own playhead to the rendered frame, and the
+# next call to Resolve's timeline (the job's locate, for the clip's name) brings the comp there too, though its time
+# had been put back. So that call is made here, and the time put back once more after it.
+RESOLVE_PLAYHEAD_LUA = """
+pcall(function()
+  app:GetProjectManager():GetCurrentProject():GetCurrentTimeline():GetCurrentVideoItem()
+  if keepTime then comp.CurrentTime = keepTime end
+end)"""
+
+
+def render_lua(host: str, node_id: str, token: str, frame: int) -> str:
+    """cvt1.32, from LTX Inpaint Video: renders the node at one frame, the way a Saver is rendered, and the node keeps
+    the picture and the mask as it draws them. The new token tells it which reading the frame is for, and makes Fusion
+    draw it again instead of using its cache. A scripted render leaves the comp's render range and current frame
+    moved, so both are put back afterwards; the comp is locked, or Fusion shows a "Render completed" box."""
+    return _lua_header(host, node_id) + f"""
+node:SetInput("readToken", {lua_string(token)})
+if node:GetInput("readToken") ~= {lua_string(token)} then say("PROBLEM the node did not take the reading") os.exit(0) end
+local keep = comp:GetAttrs()
+local keepTime = comp.CurrentTime
+comp:Lock()
+local fine, ok = pcall(function()
+  return comp:Render({{ Tool = node, Start = {int(frame)}, End = {int(frame)}, Wait = true, HiQ = true, MotionBlur = true }})
+end)
+comp:Unlock()
+pcall(function()  -- never fails the render
+  comp:SetAttrs({{ COMPN_RenderStart = keep.COMPN_RenderStart, COMPN_RenderEnd = keep.COMPN_RenderEnd }})
+  if keepTime then comp.CurrentTime = keepTime end
+end)""" + (RESOLVE_PLAYHEAD_LUA if host == "resolve" else "") + """
+say(fine and ok and "RENDERED" or "PROBLEM the render failed or was cancelled, see the Console")
+"""
+
+
+def abort_lua(host: str, node_id: str) -> str:
+    # The script that asked for the render was ended before it could unlock the comp.
+    return _lua_header(host, node_id) + '\ncomp:AbortRender()\ncomp:Unlock()\nsay("ABORTED")\n'
+
+
+def render(host: str, node_id: str, token: str, frame: int) -> tuple[list[str], str]:
+    """Waits for the render, however long. The plugin ends this process if it has to."""
+    return _run(find_fuscript(host), render_lua(host, node_id, token, frame), host, None)
+
+
+def abort(host: str, node_id: str) -> tuple[list[str], str]:
+    return _run(find_fuscript(host), abort_lua(host, node_id), host)
+
+
 def parse_output(text: str) -> list[str]:
     """The script's own lines. fuscript's banner and anything else are ignored."""
     return [line[len(PREFIX):].strip() for line in text.splitlines() if line.startswith(PREFIX)]
@@ -151,12 +209,12 @@ RESOLVE_SCRIPTING_OFF = ("Resolve's scripting is not reachable: set Preferences 
                          "External scripting to Local")
 
 
-def _run(fuscript: str, code: str, host: str = "fusion") -> tuple[list[str], str]:
+def _run(fuscript: str, code: str, host: str = "fusion", timeout: float | None = TIMEOUT_SECONDS) -> tuple[list[str], str]:
     if not fuscript:
         return [], "the host's scripting tool was not found"
     try:
         done = subprocess.run([fuscript, "-l", "lua", "-x", code], capture_output=True, text=True,
-                              timeout=TIMEOUT_SECONDS, stdin=subprocess.DEVNULL)
+                              timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [], f"scripting did not answer ({type(exc).__name__})"
     lines = parse_output(done.stdout)
@@ -171,10 +229,10 @@ def _run(fuscript: str, code: str, host: str = "fusion") -> tuple[list[str], str
 
 
 def loader_name(path: str) -> str:
-    """The Loader takes the whole file name, prefix included, so stills with different prefixes on one
-    frame get a Loader each. A tool name has letters, numbers and underscores, and starts with a letter."""
-    name = re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0])
-    return name if name[:1].isalpha() else f"LTX_{name}"
+    """cvt1.32 (Chadwick, as LTX Inpaint Video): Fusion's tool type first, then the whole file name, prefix included,
+    so stills with different prefixes on one frame get a Loader each: Loader_sh010_LTXStill_f01032_A. A tool name has
+    letters, numbers and underscores."""
+    return "Loader_" + re.sub(r"[^A-Za-z0-9_]", "_", os.path.splitext(os.path.basename(path))[0])
 
 
 def requested_folder(host: str, folder: str) -> str:
@@ -248,7 +306,7 @@ def locate(host: str, node_id: str, folder: str, fuscript: str | None = None) ->
 
 
 def deliver(where: dict, host: str, node_id: str, paths: list[str], convert=None,  # noqa: ANN001
-            why_no_convert: str = "") -> tuple[list[str], str]:
+            why_no_convert: str = "", comment: str = "") -> tuple[list[str], str]:
     """Moves each finished still from the cache to the chosen folder and adds Loaders. There is one
     file per still, which the node and the Loader both read. convert(source, target) writes it as
     DWAB; without it, or if it fails, the ZIP in the cache is what gets saved.
@@ -287,7 +345,7 @@ def deliver(where: dict, host: str, node_id: str, paths: list[str], convert=None
     if not where["wanted"]:
         notes.append(f"Saved to {folder} because {where['problem']}.")
     plates = [(p, loader_name(p)) for p in saved]
-    lines, problem = _run(where["fuscript"], loaders_lua(host, node_id, plates), host)
+    lines, problem = _run(where["fuscript"], loaders_lua(host, node_id, plates, comment=comment), host)
     added = sum(1 for line in lines if line.startswith("LOADER "))
     if problem or added != len(plates):
         notes.append(f"Loaders not added: {problem or 'scripting stopped early'}.")
