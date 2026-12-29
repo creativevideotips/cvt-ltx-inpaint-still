@@ -882,18 +882,19 @@ class InpaintStillEffect : public OFX::ImageEffect {
       placeOnCanvas(*img, canvas, picture);
     }
     if (mask_->isConnected()) {
+      std::unique_ptr<OFX::Image> img(fetch(mask_));
+      if (!img) return fail(noFrame);
       // A larger mask would land on the wrong area without a word. A smaller one can be right: a mask's
       // area can be trimmed to what it covers.
-      const OfxRectD maskRod = mask_->getRegionOfDefinition(t);
-      const int maskW = int(std::ceil(maskRod.x2)) - int(std::floor(maskRod.x1));
-      const int maskH = int(std::ceil(maskRod.y2)) - int(std::floor(maskRod.y1));
+      // Measured on the image that comes, not with getRegionOfDefinition: the host fits every mask to the picture, whatever
+      // its own size, but still reports that size there (cvt1.35: a false alarm for an HD picture in a UHD timeline).
+      const OfxRectI maskBox = img->getBounds();
+      const int maskW = maskBox.x2 - maskBox.x1, maskH = maskBox.y2 - maskBox.y1;
       if (maskW > canvas.w || maskH > canvas.h) {
         return fail("The mask is " + std::to_string(maskW) + "x" + std::to_string(maskH) + " but the picture is " +
                          std::to_string(canvas.w) + "x" + std::to_string(canvas.h) +
                          ". Make them the same size, or the fill lands on the wrong area.");
       }
-      std::unique_ptr<OFX::Image> img(fetch(mask_));
-      if (!img) return fail(noFrame);
       placeOnCanvas(*img, canvas, maskRgba);
       maskValues = maskFrom(maskRgba, true);
       if (maskValues.empty()) return fail("The green Mask input is all one value at this frame: white marks what to fill.");
@@ -1728,7 +1729,7 @@ class InpaintStillFactory : public OFX::PluginFactoryHelper<InpaintStillFactory>
     labelled(desc.definePushButtonParam(kPOpenFolder), "Open Stills Folder",
              "Makes the folder if needed and shows it in Finder, so you can check where stills will go before "
              "running a job, or bring them in by hand.", results);
-    integer(kPDwab, "DWAB Level", "Compression of the saved EXRs. Higher is smaller, lower is closer to the original.",
+    integer(kPDwab, "DWAA Level", "Compression of the saved EXRs. Higher is smaller, lower is closer to the original.",
             results, 45, 1, 200)
         ->setEvaluateOnChange(false);
     auto* name = labelled(desc.defineStringParam(kPName), "Prefix",

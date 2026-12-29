@@ -2,7 +2,7 @@
 // If a copy of the MPL was not distributed with this file, You can obtain one at
 // https://mozilla.org/MPL/2.0/.
 //
-// The plugin must read back what the worker saves: ZIP exactly, and DWAB closely.
+// The plugin must read back what the worker saves: ZIP exactly, and DWAA closely.
 //   test_plate_io <python> <worker dir>
 #include <cmath>
 #include <cstdio>
@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
       "a[2, 3] = (-1.0, 1.0, 0.125); a[39, 0] = (0.75, 0.0, 3.0); "  // past the first 16-line block
       "exr.write_exr('" + zipPath + "', a, {'cvtPlateFrame': '7'}); "
       "m, why = exr.load_openexr('" + home + "/.cache/ltx-inpaint-still/pylib', ''); "
-      "m and exr.write_dwab(m, '" + dwabPath + "', np.full((64, 128, 3), (0.25, 0.5, 0.75), np.float32), 45, alpha=b); "
+      "m and exr.write_dwaa(m, '" + dwabPath + "', np.full((64, 128, 3), (0.25, 0.5, 0.75), np.float32), 45, alpha=b); "
       "exr.write_exr('" + alphaPath + "', a, alpha=np.tile(np.linspace(0, 1, 40, dtype=np.float32)[:, None], (1, 4)))";
   if (std::system((std::string(argv[1]) + " -B -c \"" + code + "\"").c_str()) != 0) return 2;
   ltxis::Plate plate;
@@ -88,14 +88,14 @@ int main(int argc, char** argv) {
   ltxis::Plate dwab;
   if (std::ifstream(dwabPath).good()) {
     if (!ltxis::readPlate(dwabPath, dwab, err)) {
-      std::printf("DWAB read failed: %s\n", err.c_str());
+      std::printf("DWAA read failed: %s\n", err.c_str());
       ++bad;
     } else {
       if (dwab.width != 128 || dwab.height != 64) ++bad;
       check(dwab, 30, 60, 0.25f, 0.5f, 0.75f, 0.02f);
     }
   } else {
-    std::printf("(no DWAB check: the OpenEXR package is not installed)\n");
+    std::printf("(no DWAA check: the OpenEXR package is not installed)\n");
   }
   std::remove(zipPath.c_str());
   std::remove(dwabPath.c_str());

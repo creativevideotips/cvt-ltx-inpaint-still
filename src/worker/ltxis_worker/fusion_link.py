@@ -325,13 +325,13 @@ def deliver(where: dict, host: str, node_id: str, paths: list[str], convert=None
             why_no_convert: str = "", comment: str = "") -> tuple[list[str], str]:
     """Moves each finished still from the cache to the chosen folder and adds Loaders. There is one
     file per still, which the node and the Loader both read. convert(source, target) writes it as
-    DWAB; without it, or if it fails, the ZIP in the cache is what gets saved.
+    DWAA; without it, or if it fails, the ZIP in the cache is what gets saved.
     Returns where the stills are now, and what to tell the user (empty if all went well)."""
     folder = where["folder"]
     notes = []
     saved = []
     if convert is None and why_no_convert:
-        notes.append(f"Saved as ZIP, not DWAB: {why_no_convert}.")
+        notes.append(f"Saved as ZIP, not DWAA: {why_no_convert}.")
     try:
         os.makedirs(folder, exist_ok=True)
         for path in paths:
@@ -343,7 +343,7 @@ def deliver(where: dict, host: str, node_id: str, paths: list[str], convert=None
                     done = True
                 except Exception as exc:  # noqa: BLE001 - the still must not be lost over this
                     if not any(note.startswith("Saved as ZIP") for note in notes):
-                        notes.append(f"Saved as ZIP, not DWAB: {str(exc)[:120]}.")
+                        notes.append(f"Saved as ZIP, not DWAA: {str(exc)[:120]}.")
             if not done:
                 shutil.copyfile(path, target + ".part")
                 os.replace(target + ".part", target)

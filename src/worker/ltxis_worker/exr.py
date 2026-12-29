@@ -6,7 +6,7 @@
 The colour is the whole picture, not premultiplied by the alpha.
 
 write_exr and read_exr are a small ZIP writer and reader, needing only Python's zlib. The worker writes
-each still this way, in the cache. write_dwab turns it into the one file that is kept, with the official
+each still this way, in the cache. write_dwaa turns it into the one file that is kept, with the official
 OpenEXR package; if that isn't possible, the ZIP is what gets saved. The reader also takes uncompressed
 files, which is what the first builds wrote.
 String metadata goes in the header, where Fusion and other tools can read it.
@@ -112,7 +112,7 @@ OPENEXR_REQUIREMENT = "openexr==3.5.3"
 
 
 def load_openexr(library_dir: str, uv: str):  # noqa: ANN201 - the OpenEXR module, or None and the reason
-    """The official OpenEXR package, for DWAB: writing that by hand is not worth it. It goes in this
+    """The official OpenEXR package, for DWAA: writing that by hand is not worth it. It goes in this
     effect's own folder, not the runtime it shares with Alpha Gen, installed on first use."""
     import subprocess
     import sys
@@ -146,11 +146,11 @@ def load_openexr(library_dir: str, uv: str):  # noqa: ANN201 - the OpenEXR modul
         return None, f"it would not load ({exc})"
 
 
-def write_dwab(openexr, path: str, rgb: np.ndarray, level: float, metadata: dict[str, str] | None = None,  # noqa: ANN001
+def write_dwaa(openexr, path: str, rgb: np.ndarray, level: float, metadata: dict[str, str] | None = None,  # noqa: ANN001
                alpha: np.ndarray | None = None) -> None:
-    """DWAB: lossy for colour and much smaller than ZIP; a channel named A stays lossless. Replaces `path`
+    """DWAA: lossy for colour and much smaller than ZIP; a channel named A stays lossless. Replaces `path`
     only once the file is complete."""
-    header = {"compression": openexr.DWAB_COMPRESSION, "dwaCompressionLevel": float(level),
+    header = {"compression": openexr.DWAA_COMPRESSION, "dwaCompressionLevel": float(level),
               "type": openexr.scanlineimage, **(metadata or {})}
     channels = {name: rgb[..., c].astype(np.float16) for name, c in CHANNELS}
     if alpha is not None:

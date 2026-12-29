@@ -325,7 +325,7 @@ def encode_prompt(m: dict, text: str, path: str, progress: Progress, guard: Guar
     log.info(f"prompt encoded in {time.time() - t0:.1f} s: {path}")
 
 
-def dwab_converter(m: dict) -> tuple:
+def dwaa_converter(m: dict) -> tuple:
     """A function that writes the smaller saved copy, or None and the reason. Never raises."""
     library = os.path.join(m["cache_root"], "pylib")
     uv = os.path.join(m.get("model_dir", ""), "runtime", "bin", "uv")
@@ -339,7 +339,7 @@ def dwab_converter(m: dict) -> tuple:
 
     def convert(source: str, target: str) -> None:
         picture, alpha, metadata = exr.read_exr_with_alpha(source)
-        exr.write_dwab(openexr, target, picture, level, metadata, alpha=alpha)
+        exr.write_dwaa(openexr, target, picture, level, metadata, alpha=alpha)
 
     return convert, ""
 
@@ -488,7 +488,7 @@ def main() -> int:
             message += " " + m["cache_note"]
         if where:  # never fails the job: the stills are made, and the node can show them
             status.write("running", "Saving stills")
-            convert, why = dwab_converter(m)
+            convert, why = dwaa_converter(m)
             # cvt1.32: the prompt goes in each new Loader's Comments, as Nano Banana does
             paths, note = fusion_link.deliver(where, m.get("host", "fusion"), m.get("node_id", ""), paths, convert, why,
                                               comment=prompt.clean(m.get("prompt", "")))

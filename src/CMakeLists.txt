@@ -42,7 +42,7 @@ if(NOT APPLE)
 endif()
 enable_language(OBJCXX)
 
-# OpenEXR, built into the plugin so the node reads the DWAB stills it saves. From source at a pinned
+# OpenEXR, built into the plugin so the node reads the DWAA stills it saves. From source at a pinned
 # version, with its own Imath and libdeflate, whatever this Mac has installed (BSD-3-Clause, MIT).
 include(FetchContent)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)

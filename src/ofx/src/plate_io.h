@@ -18,7 +18,7 @@ struct Plate {
   bool valid() const { return width > 0 && height > 0 && !rgb.empty(); }
 };
 
-// DWAB as saved, or the ZIP or uncompressed stills of a fallback or an earlier build.
+// DWAA as saved, or the ZIP or uncompressed stills of a fallback or an earlier build.
 bool readPlate(const std::string& path, Plate& out, std::string& err);
 
 }  // namespace ltxis

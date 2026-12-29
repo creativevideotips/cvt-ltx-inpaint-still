@@ -344,14 +344,14 @@ class FusionLink(unittest.TestCase):
                 f.write(b"plate")
 
             def broken(_source, _target):
-                raise RuntimeError("no DWAB today")
+                raise RuntimeError("no DWAA today")
 
             where = {"folder": os.path.join(tmp, "saved"), "wanted": True, "comp_name": "", "problem": "", "fuscript": ""}
             paths, note = fusion_link.deliver(where, "fusion", "abc", [path], broken)
             with open(paths[0], "rb") as f:
                 self.assertEqual(f.read(), b"plate")
             self.assertFalse(os.path.exists(path))
-            self.assertIn("Saved as ZIP, not DWAB: no DWAB today", note)
+            self.assertIn("Saved as ZIP, not DWAA: no DWAA today", note)
 
     def test_no_library_says_why(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -360,7 +360,7 @@ class FusionLink(unittest.TestCase):
                 f.write(b"plate")
             where = {"folder": os.path.join(tmp, "saved"), "wanted": True, "comp_name": "", "problem": "", "fuscript": ""}
             _, note = fusion_link.deliver(where, "fusion", "abc", [path], None, "installing it failed")
-            self.assertIn("Saved as ZIP, not DWAB: installing it failed", note)
+            self.assertIn("Saved as ZIP, not DWAA: installing it failed", note)
 
     def test_a_folder_that_cannot_be_made_leaves_the_plates_where_they_are(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -418,7 +418,7 @@ class Exr(unittest.TestCase):
                     half[y, :, c].tofile(f)
         np.testing.assert_array_equal(exr.read_exr(path)[0], self.rgb)
 
-    def test_dwab_is_much_smaller_close_and_keeps_its_metadata(self):
+    def test_dwaa_is_much_smaller_close_and_keeps_its_metadata(self):
         library = os.path.expanduser("~/.cache/ltx-inpaint-still/pylib")
         uv = os.path.expanduser("~/LTX-2.5/runtime/bin/uv")
         openexr, why = exr.load_openexr(library, uv)
@@ -429,13 +429,13 @@ class Exr(unittest.TestCase):
         rgb = np.stack([x / 320, y / 256, (x + y) / 576], -1) + rng.random((256, 320, 3), dtype=np.float32) * 0.01
         zip_path, path = os.path.join(self.dir, "z.exr"), os.path.join(self.dir, "d.exr")
         exr.write_exr(zip_path, rgb)
-        exr.write_dwab(openexr, path, rgb, 45, {"cvtPlateFrame": "1032"})
-        # The matte stays exact in DWAB, soft edge included, and the colour under it is the whole picture.
+        exr.write_dwaa(openexr, path, rgb, 45, {"cvtPlateFrame": "1032"})
+        # The matte stays exact in DWAA, soft edge included, and the colour under it is the whole picture.
         alpha = np.zeros(rgb.shape[:2], np.float32)
         alpha[8:24, 8:40] = 1.0
         alpha[8, 8:40] = 0.25
         with_alpha = os.path.join(self.dir, "alpha.exr")
-        exr.write_dwab(openexr, with_alpha, rgb, 45, None, alpha=alpha)
+        exr.write_dwaa(openexr, with_alpha, rgb, 45, None, alpha=alpha)
         with openexr.File(with_alpha, separate_channels=True) as f:
             np.testing.assert_array_equal(f.channels()["A"].pixels.astype(np.float32), alpha)
         os.unlink(with_alpha)

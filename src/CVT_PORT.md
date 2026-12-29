@@ -33,6 +33,12 @@ Tests that led to this design are in `../cvtLTXInpaintTest/ltx_inpaint_test.py`.
 
 ## Versions
 
+- **cvt1.35:** no more false "The mask is 3840x2160 but the picture is 1920x1080" when the picture isn't the timeline's size.
+  Resolve fits every mask to the picture before the node gets it; the check now looks at the mask that comes, not at the
+  size Resolve reports for it.
+- **cvt1.34:** stills are saved as DWAA instead of DWAB (same level, 45): same picture and about the same size, faster to write
+  and read. The setting is now called DWAA Level; its internal name is still `dwabLevel`, so saved comps keep their value.
+  Earlier stills are read as before.
 - **cvt1.33:** in Fusion Studio the playhead and the render range stay where they were after Process and Copy for LLM.
 
   Tested in Fusion Studio 2026-12-12 (a 1280x720 EXR plate, Reference Frame 5 with the playhead on 8): 1.32 left the
